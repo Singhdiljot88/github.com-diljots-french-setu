@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import { createOpenAI } from "@ai-sdk/openai";
 import { APICallError, NoObjectGeneratedError, Output, generateText } from "ai";
-import { and, eq, gte, sql } from "drizzle-orm";
 import { z, type ZodType } from "zod";
 import { getDb } from "@/db";
 import { aiCache, aiUsage } from "@/db/schema";
@@ -130,13 +129,13 @@ export function coerceToSchema<T>(schema: ZodType<T>, raw: unknown): z.ZodSafePa
 async function checkQuota(userId: string) {
   const db = await getDb();
   const since = new Date(Date.now() - 24 * 3600_000);
-  const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(aiUsage).where(and(eq(aiUsage.userId, userId), gte(aiUsage.createdAt, since)));
-  if ((r?.n ?? 0) >= DAILY_LIMIT) throw new HttpError(429, `You have used today's ${DAILY_LIMIT} AI requests. The limit resets over the next 24 hours; the rest of the course still works.`);
+  const n = (await db.find(aiUsage, { userId })).filter((u) => u.createdAt >= since).length;
+  if (n >= DAILY_LIMIT) throw new HttpError(429, `You have used today's ${DAILY_LIMIT} AI requests. The limit resets over the next 24 hours; the rest of the course still works.`);
 }
 
 async function logUsage(userId: string, feature: AiFeature, provider: string, ok: boolean) {
   const db = await getDb();
-  await db.insert(aiUsage).values({ userId, feature, provider, ok });
+  await db.insert(aiUsage, { userId, feature, provider, ok });
 }
 
 let anthropic: Anthropic | null = null;
@@ -272,7 +271,7 @@ export async function generateJson<T>(feature: AiFeature, userId: string, o: { s
   const key = `u:${userId}:` + createHash("sha256").update(JSON.stringify([feature, provider, model, o.system, o.prompt])).digest("hex");
   const db = await getDb();
   if (o.cache) {
-    const [hit] = await db.select().from(aiCache).where(eq(aiCache.key, key));
+    const hit = await db.get(aiCache, key);
     const parsed = hit && o.schema.safeParse(hit.value);
     if (parsed && parsed.success) return { data: parsed.data, provider, model, cached: true };
   }
@@ -294,7 +293,7 @@ export async function generateJson<T>(feature: AiFeature, userId: string, o: { s
       throw new AiUnavailable("The AI answer did not match the expected format, so it was discarded. Please try again.");
     }
     ok = true;
-    if (o.cache) await db.insert(aiCache).values({ key, value: parsed.data as object }).onConflictDoUpdate({ target: aiCache.key, set: { value: parsed.data as object, createdAt: new Date() } });
+    if (o.cache) await db.upsert(aiCache, { key, userId, value: parsed.data as object, createdAt: new Date() });
     return { data: parsed.data, provider, model, cached: false };
   } finally {
     await logUsage(userId, feature, provider, ok);

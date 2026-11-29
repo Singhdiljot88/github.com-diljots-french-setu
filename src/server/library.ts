@@ -1,5 +1,4 @@
 import "server-only";
-import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts } from "@/db/schema";
 import { allLessons } from "./content";
@@ -11,8 +10,7 @@ export type LibraryItem = { day: number; phase: number; title: string; titleEn: 
 export async function libraryItems(userId: string, kind: "listening" | "reading"): Promise<LibraryItem[]> {
   const ls = await allLessons();
   const db = await getDb();
-  const rows = await db.select({ itemRef: attempts.itemRef, correct: attempts.correct, createdAt: attempts.createdAt }).from(attempts)
-    .where(and(eq(attempts.userId, userId), inArray(attempts.kind, [kind])));
+  const rows = await db.find(attempts, { userId, kind });
   const latest = new Map<string, { correct: boolean | null; at: number }>();
   for (const r of rows) {
     const prev = latest.get(r.itemRef);

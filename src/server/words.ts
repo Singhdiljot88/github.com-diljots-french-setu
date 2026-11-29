@@ -1,5 +1,4 @@
 import "server-only";
-import { and, asc, eq, gt, lte, sql, inArray, isNotNull } from "drizzle-orm";
 import { getDb } from "@/db";
 import { reviewCards, reviewLogs, savedWords, type CardKind } from "@/db/schema";
 import { schedule, type Rating } from "@/lib/srs";
@@ -24,23 +23,25 @@ export async function saveWord(userId: string, w: SaveWord) {
   const db = await getDb();
   const fr = w.fr.trim().replace(/\s+/g, " ");
   if (!fr || fr.length > 200) throw new HttpError(400, "Invalid word");
-  const inserted = await db.insert(savedWords).values({
-    userId, fr, en: w.en.trim().slice(0, 300), hi: (w.hi ?? "").trim().slice(0, 300), gender: w.gender ?? null, isPhrase: !!w.isPhrase,
-    entryId: w.entryId ?? null, source: w.source, sourceRef: w.sourceRef ?? null, personalExample: w.personalExample ?? null,
-  }).onConflictDoNothing().returning({ id: savedWords.id });
-  if (inserted.length === 0) {
-    const [existing] = await db.select({ id: savedWords.id }).from(savedWords).where(and(eq(savedWords.userId, userId), eq(savedWords.fr, fr)));
+  const existing = await db.findOne(savedWords, { userId, fr });
+  if (existing) {
     if (w.kinds?.length) await addCards(userId, existing.id, w.kinds);
     return { id: existing.id, created: false };
   }
-  await addCards(userId, inserted[0].id, w.kinds ?? defaultKinds(w));
-  return { id: inserted[0].id, created: true };
+  const inserted = await db.insert(savedWords, {
+    userId, fr, en: w.en.trim().slice(0, 300), hi: (w.hi ?? "").trim().slice(0, 300), gender: w.gender ?? null, isPhrase: !!w.isPhrase,
+    entryId: w.entryId ?? null, source: w.source, sourceRef: w.sourceRef ?? null, personalExample: w.personalExample ?? null,
+  });
+  await addCards(userId, inserted.id, w.kinds ?? defaultKinds(w));
+  return { id: inserted.id, created: true };
 }
 
 export async function addCards(userId: string, savedWordId: string, kinds: CardKind[]) {
   const db = await getDb();
   if (!kinds.length) return;
-  await db.insert(reviewCards).values(kinds.map((kind) => ({ userId, savedWordId, kind }))).onConflictDoNothing();
+  // One card per (word, kind).
+  const have = new Set((await db.find(reviewCards, { userId, savedWordId })).map((c) => c.kind));
+  for (const kind of new Set(kinds)) if (!have.has(kind)) await db.insert(reviewCards, { userId, savedWordId, kind });
 }
 
 type QueueOpts = { timezone: string; dailyMinutes: DailyMinutes; now?: Date };
@@ -52,15 +53,17 @@ export async function reviewQueue(userId: string, o: QueueOpts) {
   const today = localDate(o.timezone, now);
   const dayEnd = endOfLocalDay(today, o.timezone);
   const dayStart = startOfLocalDay(today, o.timezone);
-  const [{ newToday }] = await db.select({ newToday: sql<number>`count(*)::int` }).from(reviewCards)
-    .where(and(eq(reviewCards.userId, userId), isNotNull(reviewCards.firstReviewedAt), gt(reviewCards.firstReviewedAt, dayStart)));
-  const newLimit = Math.max(0, NEW_CARD_LIMIT[o.dailyMinutes] - Number(newToday));
+  const cards = await db.find(reviewCards, { userId });
+  const words = new Map((await db.find(savedWords, { userId })).map((w) => [w.id, w]));
+  const newToday = cards.filter((c) => c.firstReviewedAt && c.firstReviewedAt > dayStart).length;
+  const newLimit = Math.max(0, NEW_CARD_LIMIT[o.dailyMinutes] - newToday);
   const reviewLimit = REVIEW_LIMIT[o.dailyMinutes];
 
-  const due = await db.select({ card: reviewCards, word: savedWords }).from(reviewCards).innerJoin(savedWords, eq(savedWords.id, reviewCards.savedWordId))
-    .where(and(eq(reviewCards.userId, userId), sql`${reviewCards.state} <> 'new'`, lte(reviewCards.dueAt, dayEnd))).orderBy(asc(reviewCards.dueAt));
-  const fresh = newLimit > 0 ? await db.select({ card: reviewCards, word: savedWords }).from(reviewCards).innerJoin(savedWords, eq(savedWords.id, reviewCards.savedWordId))
-    .where(and(eq(reviewCards.userId, userId), eq(reviewCards.state, "new"))).orderBy(asc(reviewCards.firstAddedAt), asc(reviewCards.kind)).limit(newLimit * 3) : [];
+  const withWord = (list: typeof cards) => list.flatMap((card) => { const word = card.savedWordId ? words.get(card.savedWordId) : undefined; return word ? [{ card, word }] : []; });
+  const dueCards = cards.filter((c) => c.state !== "new" && c.dueAt <= dayEnd);
+  const due = withWord([...dueCards].sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime()));
+  const newCards = cards.filter((c) => c.state === "new");
+  const fresh = newLimit > 0 ? withWord([...newCards].sort((a, b) => a.firstAddedAt.getTime() - b.firstAddedAt.getTime() || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0))).slice(0, newLimit * 3) : [];
 
   // Learning cards due later today are included; the client shows each one when its time comes.
   const dueNow = due;
@@ -73,8 +76,8 @@ export async function reviewQueue(userId: string, o: QueueOpts) {
     if (seenWords.has(d.word.id)) continue; // bury siblings: one new card per word per day
     out.push(d); seenWords.add(d.word.id); added++;
   }
-  const [{ total }] = await db.select({ total: sql<number>`count(*)::int` }).from(reviewCards).where(and(eq(reviewCards.userId, userId), sql`${reviewCards.state} <> 'new'`, lte(reviewCards.dueAt, dayEnd)));
-  const [{ newWaiting }] = await db.select({ newWaiting: sql<number>`count(*)::int` }).from(reviewCards).where(and(eq(reviewCards.userId, userId), eq(reviewCards.state, "new")));
+  const total = dueCards.length;
+  const newWaiting = newCards.length;
   return {
     cards: out.map(({ card, word }) => ({ card, word })),
     dueTotal: Number(total),
@@ -86,14 +89,15 @@ export async function reviewQueue(userId: string, o: QueueOpts) {
 
 export async function rateCard(userId: string, cardId: string, rating: Rating, answer: string | undefined, now = new Date()) {
   const db = await getDb();
-  const [card] = await db.select().from(reviewCards).where(and(eq(reviewCards.id, cardId), eq(reviewCards.userId, userId)));
+  const found = await db.get(reviewCards, cardId);
+  const card = found?.userId === userId ? found : null;
   if (!card) throw new HttpError(404, "Card not found");
   const next = schedule(card, rating, now);
-  await db.update(reviewCards).set({
+  await db.update(reviewCards, card.id, {
     state: next.state, ease: next.ease, intervalDays: next.intervalDays, step: next.step, reps: next.reps, lapses: next.lapses, dueAt: next.dueAt,
     lastReviewedAt: now, firstReviewedAt: card.firstReviewedAt ?? now,
-  }).where(eq(reviewCards.id, card.id));
-  await db.insert(reviewLogs).values({
+  });
+  await db.insert(reviewLogs, {
     userId, cardId: card.id, rating, answer: answer?.slice(0, 300) ?? null, prevState: card.state, prevDueAt: card.dueAt, prevIntervalDays: card.intervalDays,
     nextDueAt: next.dueAt, nextIntervalDays: next.intervalDays, reviewedAt: now,
   });
@@ -102,20 +106,37 @@ export async function rateCard(userId: string, cardId: string, rating: Rating, a
 
 export async function wordHistory(userId: string, wordId: string) {
   const db = await getDb();
-  const [word] = await db.select().from(savedWords).where(and(eq(savedWords.id, wordId), eq(savedWords.userId, userId)));
+  const found = await db.get(savedWords, wordId);
+  const word = found?.userId === userId ? found : null;
   if (!word) throw new HttpError(404, "Word not found");
-  const cards = await db.select().from(reviewCards).where(and(eq(reviewCards.savedWordId, wordId), eq(reviewCards.userId, userId)));
-  const logs = cards.length ? await db.select().from(reviewLogs).where(and(eq(reviewLogs.userId, userId), inArray(reviewLogs.cardId, cards.map((c) => c.id)))).orderBy(asc(reviewLogs.reviewedAt)) : [];
+  const cards = await db.find(reviewCards, { savedWordId: wordId, userId });
+  const ids = new Set(cards.map((c) => c.id));
+  const logs = cards.length ? (await db.find(reviewLogs, { userId })).filter((l) => ids.has(l.cardId)).sort((a, b) => a.reviewedAt.getTime() - b.reviewedAt.getTime()) : [];
   return { word, cards, logs };
 }
 
 /** "Retained" = review-state cards with an interval of at least 7 days. */
 export async function vocabularyStats(userId: string) {
   const db = await getDb();
-  const [r] = await db.select({
-    words: sql<number>`count(distinct ${savedWords.id})::int`,
-    retained: sql<number>`count(distinct case when ${reviewCards.state} = 'review' and ${reviewCards.intervalDays} >= 7 then ${savedWords.id} end)::int`,
-    learning: sql<number>`count(distinct case when ${reviewCards.state} in ('learning','relearning') or (${reviewCards.state} = 'review' and ${reviewCards.intervalDays} < 7) then ${savedWords.id} end)::int`,
-  }).from(savedWords).leftJoin(reviewCards, eq(reviewCards.savedWordId, savedWords.id)).where(eq(savedWords.userId, userId));
-  return { words: Number(r.words), retained: Number(r.retained), learning: Number(r.learning) };
+  return vocabularyCounts(await db.find(savedWords, { userId }), await db.find(reviewCards, { userId }));
+}
+
+/** Pure: distinct words, words with a retained card, and words with a card still being learned. */
+export function vocabularyCounts(words: { id: string }[], cards: { savedWordId: string | null; state: string; intervalDays: number }[]) {
+  const ids = new Set(words.map((w) => w.id));
+  const retained = new Set<string>(), learning = new Set<string>();
+  for (const c of cards) {
+    if (!c.savedWordId || !ids.has(c.savedWordId)) continue;
+    if (c.state === "review" && c.intervalDays >= 7) retained.add(c.savedWordId);
+    if (c.state === "learning" || c.state === "relearning" || (c.state === "review" && c.intervalDays < 7)) learning.add(c.savedWordId);
+  }
+  return { words: ids.size, retained: retained.size, learning: learning.size };
+}
+
+/** Deletes a saved word with its review cards and their review history. */
+export async function deleteWord(userId: string, wordId: string) {
+  const db = await getDb();
+  if (!(await db.getOwned(savedWords, wordId, userId))) return;
+  for (const card of await db.removeWhere(reviewCards, { userId, savedWordId: wordId })) await db.removeWhere(reviewLogs, { userId, cardId: card.id });
+  await db.remove(savedWords, wordId);
 }

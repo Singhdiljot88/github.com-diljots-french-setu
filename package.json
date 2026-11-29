@@ -2,17 +2,16 @@
   "name": "french-setu",
   "version": "0.1.0",
   "private": true,
-  "description": "French Setu — 120 Days to TEF. A French course for English- and Hindi-speaking beginners.",
+  "description": "French Setu \u2014 120 Days to TEF. A French course for English- and Hindi-speaking beginners.",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "tsx --conditions=react-server scripts/migrate.ts",
     "content:validate": "tsx scripts/validate-content.ts",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "db:copy": "tsx --conditions=react-server scripts/copy-to-firestore.ts"
   },
   "engines": {
     "node": "24.x"
@@ -20,14 +19,13 @@
   "dependencies": {
     "@ai-sdk/openai": "^4.0.121",
     "@anthropic-ai/sdk": "^0.135.0",
-    "@electric-sql/pglite": "^0.5.10",
     "@fontsource-variable/inter": "^5.3.0",
     "@fontsource-variable/noto-sans-devanagari": "^5.3.0",
     "@spekoai/sdk": "0.5.6",
     "ai": "^7.0.176",
     "drizzle-orm": "^0.45.4",
+    "firebase-admin": "^14.5.1",
     "next": "^16.4.2",
-    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
@@ -37,10 +35,8 @@
     "@playwright/test": "^1.56.1",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/node": "^22.20.5",
-    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "drizzle-kit": "^0.31.11",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.15",
     "typescript": "5.9",

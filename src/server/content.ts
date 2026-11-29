@@ -1,10 +1,9 @@
 import "server-only";
-import { and, asc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
-import { dictEntries, lessons } from "@/db/schema";
+import { lessons } from "@/db/schema";
 import type { Day } from "@/content/schema";
 import type { DictEntry } from "@/content/dictionary-schema";
-import { CURRICULUM_VERSION, loadMocksFromDisk } from "@/content/load";
+import { CURRICULUM_VERSION, DICTIONARY_SOURCE, loadDictionaryFromDisk, loadMocksFromDisk } from "@/content/load";
 import { OUTLINE } from "@/content/outline";
 import { buildIndex, search, type DictIndex } from "@/lib/dict-search";
 import type { Mock } from "@/content/mock-schema";
@@ -16,7 +15,7 @@ const cache: Cache = (g.__fsContent ??= {});
 export async function allLessons() {
   if (!cache.lessons) {
     const db = await getDb();
-    const rows = await db.select().from(lessons).where(eq(lessons.curriculumVersion, CURRICULUM_VERSION)).orderBy(asc(lessons.day));
+    const rows = (await db.find(lessons, { curriculumVersion: CURRICULUM_VERSION })).sort((a, b) => a.day - b.day);
     cache.lessons = new Map(rows.map((r) => [r.day, { day: r.content as Day, reviewStatus: r.reviewStatus, hash: r.contentHash }]));
   }
   return cache.lessons;
@@ -32,11 +31,15 @@ export async function courseMap() {
   return OUTLINE.map((o) => ({ ...o, available: ls.has(o.day), titleHi: ls.get(o.day)?.day.title.hi, titleFr: ls.get(o.day)?.day.title.fr }));
 }
 
+/**
+ * The dictionary is searched from the copy bundled with the app. It is the same content the
+ * seed writes to the dict_entries collection, and reading it from disk saves ~1,700 database
+ * reads on every cold start.
+ */
 export async function dictIndex(): Promise<DictIndex> {
   if (!cache.dict) {
-    const db = await getDb();
-    const rows = await db.select().from(dictEntries);
-    cache.dict = buildIndex(rows.map((r) => ({ id: r.id, entry: r.data as DictEntry, source: r.source })));
+    await getDb(); // keeps the stored copy seeded
+    cache.dict = buildIndex(loadDictionaryFromDisk().entries.map((r) => ({ id: r.id, entry: r.entry as DictEntry, source: DICTIONARY_SOURCE })));
   }
   return cache.dict;
 }
@@ -52,8 +55,7 @@ export async function getEntry(id: string) {
 
 export async function lessonReviewStatus(day: number) {
   const db = await getDb();
-  const [r] = await db.select({ s: lessons.reviewStatus }).from(lessons).where(and(eq(lessons.curriculumVersion, CURRICULUM_VERSION), eq(lessons.day, day)));
-  return r?.s ?? null;
+  return (await db.get(lessons, `${CURRICULUM_VERSION}_${day}`))?.reviewStatus ?? null;
 }
 
 export function getMocks(): Mock[] {

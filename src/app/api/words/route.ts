@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { savedWords } from "@/db/schema";
 import { authed, body } from "@/server/http";
@@ -7,7 +6,7 @@ import { saveWord } from "@/server/words";
 
 export const GET = authed(async ({ user }) => {
   const db = await getDb();
-  const words = await db.select().from(savedWords).where(eq(savedWords.userId, user.id)).orderBy(desc(savedWords.createdAt));
+  const words = (await db.find(savedWords, { userId: user.id })).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   return { words };
 });
 

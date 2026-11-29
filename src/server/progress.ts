@@ -1,5 +1,4 @@
 import "server-only";
-import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts, dayProgress, mistakes, studyLog, type MistakeCategory, type Skill } from "@/db/schema";
 import { CURRICULUM_VERSION } from "@/content/load";
@@ -12,11 +11,12 @@ import { HttpError } from "./http";
 import { saveWord } from "./words";
 import type { Profile } from "./learner";
 
+export const dayProgressId = (userId: string, day: number) => `${userId}_${day}`;
+
 export async function ensureDayRow(userId: string, day: number) {
   const db = await getDb();
-  await db.insert(dayProgress).values({ userId, day, curriculumVersion: CURRICULUM_VERSION }).onConflictDoNothing();
-  const [row] = await db.select().from(dayProgress).where(and(eq(dayProgress.userId, userId), eq(dayProgress.day, day)));
-  return row;
+  const row = await db.insertIfAbsent(dayProgress, { userId, day, curriculumVersion: CURRICULUM_VERSION });
+  return row ?? (await db.get(dayProgress, dayProgressId(userId, day)))!;
 }
 
 /**
@@ -37,12 +37,12 @@ export async function completeBlock(userId: string, profile: Profile, day: numbe
   if (block === "assessment" && row.assessmentScore == null && lesson.day.assessment.length > 0) throw new HttpError(409, "Submit the check first. · पहले जाँच के उत्तर जमा करें।");
   const activities = { ...row.activities, [block]: true };
   const allDone = requiredBlocks(day, profile).every((b) => activities[b]);
-  await db.update(dayProgress).set({
+  await db.update(dayProgress, dayProgressId(userId, day), {
     activities,
     status: allDone ? "completed" : row.status,
     completedAt: allDone && !row.completedAt ? new Date() : row.completedAt,
-  }).where(and(eq(dayProgress.userId, userId), eq(dayProgress.day, day)));
-  if (minutes > 0) await db.insert(studyLog).values({ userId, localDate: localDate(profile.timezone), activity: `day${day}:${block}`, minutes: Math.min(240, minutes) });
+  });
+  if (minutes > 0) await db.insert(studyLog, { userId, localDate: localDate(profile.timezone), activity: `day${day}:${block}`, minutes: Math.min(240, minutes) });
   if (block === "learn") await addLessonVocabulary(userId, lesson.day);
   return { activities, completed: allDone };
 }
@@ -60,22 +60,22 @@ export async function addLessonVocabulary(userId: string, d: Day) {
 export async function logMinutes(userId: string, profile: Profile, activity: string, minutes: number) {
   const db = await getDb();
   if (minutes <= 0) return;
-  await db.insert(studyLog).values({ userId, localDate: localDate(profile.timezone), activity, minutes: Math.min(240, minutes) });
+  await db.insert(studyLog, { userId, localDate: localDate(profile.timezone), activity, minutes: Math.min(240, minutes) });
 }
 
 export async function recordAttempt(userId: string, a: { day?: number | null; kind: string; itemRef: string; skill: Skill; correct?: boolean | null; score?: number | null; response?: unknown }) {
   const db = await getDb();
-  await db.insert(attempts).values({ userId, day: a.day ?? null, kind: a.kind, itemRef: a.itemRef, skill: a.skill, correct: a.correct ?? null, score: a.score ?? null, response: a.response ?? null, contentVersion: CURRICULUM_VERSION });
+  await db.insert(attempts, { userId, day: a.day ?? null, kind: a.kind, itemRef: a.itemRef, skill: a.skill, correct: a.correct ?? null, score: a.score ?? null, response: a.response ?? null, contentVersion: CURRICULUM_VERSION });
 }
 
 export async function addMistake(userId: string, m: { category: MistakeCategory; source: string; sourceRef?: string; original: string; corrected: string; explanation: { en: string; hi?: string }; drill?: { prompt: string; answer: string; accept?: string[] } | null }) {
   const db = await getDb();
-  const [existing] = await db.select().from(mistakes).where(and(eq(mistakes.userId, userId), eq(mistakes.category, m.category), eq(mistakes.original, m.original), eq(mistakes.corrected, m.corrected)));
+  const existing = await db.findOne(mistakes, { userId, category: m.category, original: m.original, corrected: m.corrected });
   if (existing) {
-    await db.update(mistakes).set({ occurrences: sql`${mistakes.occurrences} + 1`, lastSeenAt: new Date(), resolved: false }).where(eq(mistakes.id, existing.id));
+    await db.update(mistakes, existing.id, { occurrences: existing.occurrences + 1, lastSeenAt: new Date(), resolved: false });
     return existing.id;
   }
-  const [r] = await db.insert(mistakes).values({ userId, ...m, drill: m.drill ?? null }).returning({ id: mistakes.id });
+  const r = await db.insert(mistakes, { userId, ...m, drill: m.drill ?? null });
   return r.id;
 }
 
@@ -130,6 +130,6 @@ export async function gradeAssessment(userId: string, day: number, responses: un
   }
   const db = await getDb();
   await ensureDayRow(userId, day);
-  await db.update(dayProgress).set({ assessmentScore: score }).where(and(eq(dayProgress.userId, userId), eq(dayProgress.day, day)));
+  await db.update(dayProgress, dayProgressId(userId, day), { assessmentScore: score });
   return { score, results };
 }

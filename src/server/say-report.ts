@@ -1,5 +1,4 @@
 import "server-only";
-import { and, asc, eq, gte } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts } from "@/db/schema";
 import { statusFor, type Status } from "@/lib/speech-match";
@@ -14,9 +13,9 @@ export type PhraseRow = {
 /** Builds the "best attempts" report from saved Say-it attempts. Only counts what the recognizer wrote. */
 export async function sayReport(userId: string, since?: Date) {
   const db = await getDb();
-  const rows = await db.select().from(attempts)
-    .where(and(eq(attempts.userId, userId), eq(attempts.kind, "say_phrase"), since ? gte(attempts.createdAt, since) : undefined))
-    .orderBy(asc(attempts.createdAt)).limit(5000);
+  const rows = (await db.find(attempts, { userId, kind: "say_phrase" }))
+    .filter((a) => !since || a.createdAt >= since)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).slice(0, 5000);
   const by = new Map<string, { day: number | null; list: { r: R; at: Date }[] }>();
   for (const a of rows) {
     const r = a.response as R | null;

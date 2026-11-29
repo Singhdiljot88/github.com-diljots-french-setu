@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { and, desc, eq, inArray } from "drizzle-orm";
 import { getDb } from "@/db";
 import { mistakes, writingDrafts } from "@/db/schema";
 import { getCurrentUser, getProfile } from "@/server/auth";
@@ -26,10 +25,12 @@ export default async function WritingStudio() {
   const st = await learnerState(user.id, profile);
   const tasks = await studioTasks();
   const db = await getDb();
-  const drafts = await db.select({ taskRef: writingDrafts.taskRef, status: writingDrafts.status, updatedAt: writingDrafts.updatedAt }).from(writingDrafts).where(eq(writingDrafts.userId, user.id)).orderBy(desc(writingDrafts.updatedAt));
+  const drafts = (await db.find(writingDrafts, { userId: user.id })).sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
   const status = new Map<string, string>();
   for (const d of drafts) if (!status.has(d.taskRef)) status.set(d.taskRef, d.status);
-  const errs = await db.select().from(mistakes).where(and(eq(mistakes.userId, user.id), inArray(mistakes.source, ["writing", "speaking"]), eq(mistakes.resolved, false))).orderBy(desc(mistakes.occurrences), desc(mistakes.lastSeenAt)).limit(40);
+  const errs = (await db.find(mistakes, { userId: user.id, resolved: false }))
+    .filter((m) => m.source === "writing" || m.source === "speaking")
+    .sort((a, b) => b.occurrences - a.occurrences || b.lastSeenAt.getTime() - a.lastSeenAt.getTime()).slice(0, 40);
   const byCat = new Map<string, number>();
   for (const m of errs) byCat.set(m.category, (byCat.get(m.category) ?? 0) + m.occurrences);
 

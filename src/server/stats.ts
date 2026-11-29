@@ -1,7 +1,8 @@
 import "server-only";
-import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { attempts, mistakes, type Skill } from "@/db/schema";
+import { attempts, mistakes, type MistakeCategory, type Skill } from "@/db/schema";
+
+const newestFirst = (a: { createdAt: Date }, b: { createdAt: Date }) => b.createdAt.getTime() - a.createdAt.getTime();
 
 export const SKILLS: Skill[] = ["listening", "reading", "speaking", "writing", "vocabulary", "grammar", "pronunciation"];
 
@@ -11,27 +12,27 @@ export type SkillStat = { skill: Skill; attempts: number; recentAccuracy: number
 export async function skillStats(userId: string): Promise<SkillStat[]> {
   const db = await getDb();
   const out: SkillStat[] = [];
+  const all = await db.find(attempts, { userId });
   for (const skill of SKILLS) {
-    const rows = await db.select({ correct: attempts.correct, score: attempts.score }).from(attempts)
-      .where(and(eq(attempts.userId, userId), eq(attempts.skill, skill), sql`(${attempts.correct} is not null or ${attempts.score} is not null)`))
-      .orderBy(desc(attempts.createdAt)).limit(60);
+    const mine = all.filter((a) => a.skill === skill);
+    const rows = mine.filter((a) => a.correct !== null || a.score !== null).sort(newestFirst).slice(0, 60);
     const val = (r: { correct: boolean | null; score: number | null }) => r.score ?? (r.correct ? 1 : 0);
     const recent = rows.slice(0, 30), prev = rows.slice(30);
     const avg = (xs: typeof rows) => (xs.length >= 3 ? xs.reduce((s, r) => s + val(r), 0) / xs.length : null);
-    const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(attempts).where(and(eq(attempts.userId, userId), eq(attempts.skill, skill)));
-    out.push({ skill, attempts: Number(n), recentAccuracy: avg(recent), previousAccuracy: avg(prev) });
+    out.push({ skill, attempts: mine.length, recentAccuracy: avg(recent), previousAccuracy: avg(prev) });
   }
   return out;
 }
 
 export async function topMistakes(userId: string, limit = 5) {
   const db = await getDb();
-  return db.select().from(mistakes).where(and(eq(mistakes.userId, userId), eq(mistakes.resolved, false)))
-    .orderBy(desc(mistakes.occurrences), desc(mistakes.lastSeenAt)).limit(limit);
+  return (await db.find(mistakes, { userId, resolved: false }))
+    .sort((a, b) => b.occurrences - a.occurrences || b.lastSeenAt.getTime() - a.lastSeenAt.getTime()).slice(0, limit);
 }
 
 export async function mistakeCategoryCounts(userId: string) {
   const db = await getDb();
-  return db.select({ category: mistakes.category, n: sql<number>`sum(${mistakes.occurrences})::int` }).from(mistakes)
-    .where(and(eq(mistakes.userId, userId), eq(mistakes.resolved, false))).groupBy(mistakes.category);
+  const by = new Map<MistakeCategory, number>();
+  for (const m of await db.find(mistakes, { userId, resolved: false })) by.set(m.category, (by.get(m.category) ?? 0) + m.occurrences);
+  return [...by].map(([category, n]) => ({ category, n }));
 }

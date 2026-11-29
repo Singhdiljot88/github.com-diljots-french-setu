@@ -1,5 +1,4 @@
 import "server-only";
-import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts, dayProgress } from "@/db/schema";
 import { skillStats, topMistakes } from "./stats";
@@ -16,7 +15,7 @@ export async function adaptations(userId: string, todayDay: number): Promise<Ada
   const stats = await skillStats(userId);
   const by = Object.fromEntries(stats.map((s) => [s.skill, s]));
 
-  const weakDays = await db.select().from(dayProgress).where(eq(dayProgress.userId, userId));
+  const weakDays = await db.find(dayProgress, { userId });
   const lowAssess = weakDays.filter((d) => d.assessmentScore !== null && d.assessmentScore < 0.6 && d.day < todayDay).sort((a, b) => b.day - a.day)[0];
   if (lowAssess) out.push({
     key: `redo-${lowAssess.day}`, href: `/lesson/${lowAssess.day}#assessment`,
@@ -27,7 +26,7 @@ export async function adaptations(userId: string, todayDay: number): Promise<Ada
 
   const listening = by.listening;
   if (listening?.recentAccuracy !== null && listening?.recentAccuracy !== undefined && listening.recentAccuracy < 0.6) {
-    const [last] = await db.select({ day: attempts.day }).from(attempts).where(and(eq(attempts.userId, userId), eq(attempts.skill, "listening"), eq(attempts.correct, false))).orderBy(desc(attempts.createdAt)).limit(1);
+    const [last] = (await db.find(attempts, { userId, skill: "listening", correct: false })).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     const d = last?.day ?? Math.max(1, todayDay - 1);
     out.push({ key: "listening", href: `/lesson/${d}#listening`, en: `Extra listening: replay the Day ${d} audio at slow speed, then do its dictation again.`, hi: `अतिरिक्त सुनना: दिन ${d} का ऑडियो धीमी गति से दोबारा सुनिए, फिर उसका डिक्टेशन फिर से कीजिए।`, reason: `Recent listening accuracy ${Math.round(listening.recentAccuracy * 100)}%` });
   }

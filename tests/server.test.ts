@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Each run gets a fresh in-memory database and no AI keys, so these tests exercise demo mode.
+// With FIRESTORE_EMULATOR_HOST and FIREBASE_PROJECT_ID set, the same tests run against the Firestore emulator.
 vi.hoisted(() => {
-  process.env.PGLITE_DIR = "memory://";
-  delete process.env.DATABASE_URL;
+  process.env.LOCAL_DB_FILE = "memory://";
+  delete process.env.FIREBASE_SERVICE_ACCOUNT;
+  if (!process.env.FIRESTORE_EMULATOR_HOST) delete process.env.FIREBASE_PROJECT_ID;
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.OPENAI_API_KEY;
   delete process.env.SPEKO_API_KEY;
@@ -14,7 +16,6 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({ get: (k: string) => (jar.has(k) ? { value: jar.get(k) } : undefined), set: (k: string, v: string) => jar.set(k, v), delete: (k: string) => jar.delete(k) }),
 }));
 
-import { and, eq, sql } from "drizzle-orm";
 import { closeDb, getDb } from "@/db";
 import * as t from "@/db/schema";
 import { hashPassword } from "@/server/auth";
@@ -35,8 +36,8 @@ const httpStatus = async (p: Promise<unknown>) => { try { await p; return 200; }
 
 async function makeUser(email: string) {
   const db = await getDb();
-  const [u] = await db.insert(t.users).values({ email, passwordHash: await hashPassword("password123") }).returning();
-  await db.insert(t.profiles).values({ userId: u.id, startDate: "2026-10-01", timezone: "UTC" });
+  const u = await db.insert(t.users, { email, passwordHash: await hashPassword("password123") });
+  await db.insert(t.profiles, { userId: u.id, startDate: "2026-10-01", timezone: "UTC" });
   return u.id;
 }
 
@@ -67,15 +68,15 @@ describe("spaced review persistence", () => {
   it("rating a saved word's card moves its due date and logs the review", async () => {
     const { id } = await saveWord(A, { fr: "la maison", en: "house", gender: "f", source: "dictionary" });
     const db = await getDb();
-    const cards = await db.select().from(t.reviewCards).where(eq(t.reviewCards.savedWordId, id));
+    const cards = await db.find(t.reviewCards, { savedWordId: id });
     expect(cards.length).toBeGreaterThan(0);
     const now = new Date("2026-10-18T12:00:00Z");
     await rateCard(A, cards[0].id, "easy", "house", now);
-    const [after] = await db.select().from(t.reviewCards).where(eq(t.reviewCards.id, cards[0].id));
+    const after = (await db.get(t.reviewCards, cards[0].id))!;
     expect(after).toMatchObject({ state: "review", intervalDays: 4 });
     expect(after.dueAt.toISOString()).toBe("2026-10-22T12:00:00.000Z");
     expect(await httpStatus(rateCard(B, cards[0].id, "good", undefined))).toBe(404);
-    const logs = await db.select().from(t.reviewLogs).where(eq(t.reviewLogs.cardId, cards[0].id));
+    const logs = await db.find(t.reviewLogs, { cardId: cards[0].id });
     expect(logs).toHaveLength(1);
   });
 });
@@ -86,7 +87,7 @@ describe("writing autosave and timed submission", () => {
     const saved = await saveDraft(A, d.id, "Je suis arrivé hier soir.", "autosave");
     expect(saved).toMatchObject({ text: "Je suis arrivé hier soir.", wordCount: 5, status: "draft" });
     const db = await getDb();
-    await db.update(t.writingDrafts).set({ timerStartedAt: new Date(Date.now() - 120_000) }).where(eq(t.writingDrafts.id, d.id));
+    await db.update(t.writingDrafts, d.id, { timerStartedAt: new Date(Date.now() - 120_000) });
     const after = await loadDraft(A, d.id);
     expect(after.status).toBe("submitted");
     expect(after.text).toBe("Je suis arrivé hier soir.");
@@ -119,7 +120,7 @@ describe("practice exam under exam rules", () => {
     expect(later.attempt.state.sections.reading.answers[q.id]).toBe(q.q.answer);
     expect(await httpStatus(saveAnswer(A, a.id, "reading", q.id, 0))).toBe(409);
     const db = await getDb();
-    const rows = await db.select().from(t.attempts).where(and(eq(t.attempts.userId, A), eq(t.attempts.kind, "mock_reading")));
+    const rows = await db.find(t.attempts, { userId: A, kind: "mock_reading" });
     expect(rows[0].score).toBeCloseTo(1 / 40);
   });
 
@@ -175,8 +176,7 @@ describe("data export and account deletion", () => {
     const db = await getDb();
     const tables = [t.profiles, t.mistakes, t.mockAttempts, t.writingDrafts, t.writingRevisions, t.attempts, t.sessions];
     for (const table of tables) {
-      const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(table).where(eq(table.userId, A));
-      expect(Number(r.n)).toBe(0);
+      expect(await db.find(table, { userId: A })).toHaveLength(0);
     }
     expect((await listMistakes(B)).length).toBe(1);
   });

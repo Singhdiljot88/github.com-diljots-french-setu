@@ -1,5 +1,4 @@
 import "server-only";
-import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { mistakes, type MistakeCategory, type Skill } from "@/db/schema";
 import { checkAnswer } from "@/lib/text";
@@ -15,27 +14,26 @@ export const CATEGORY_SKILL: Record<MistakeCategory, Skill> = {
 
 export async function listMistakes(userId: string) {
   const db = await getDb();
-  return db.select().from(mistakes).where(eq(mistakes.userId, userId)).orderBy(desc(mistakes.lastSeenAt)).limit(1000);
+  return (await db.find(mistakes, { userId })).sort((a, b) => b.lastSeenAt.getTime() - a.lastSeenAt.getTime()).slice(0, 1000);
 }
 
 async function load(userId: string, id: string) {
   const db = await getDb();
-  const [m] = await db.select().from(mistakes).where(and(eq(mistakes.id, id), eq(mistakes.userId, userId)));
-  if (!m) throw new HttpError(404, "Mistake not found");
+  const m = await db.get(mistakes, id);
+  if (!m || m.userId !== userId) throw new HttpError(404, "Mistake not found");
   return m;
 }
 
 export async function setResolved(userId: string, id: string, resolved: boolean) {
   await load(userId, id);
   const db = await getDb();
-  const [m] = await db.update(mistakes).set({ resolved }).where(and(eq(mistakes.id, id), eq(mistakes.userId, userId))).returning();
-  return m;
+  return (await db.update(mistakes, id, { resolved }))!;
 }
 
 export async function deleteMistake(userId: string, id: string) {
   await load(userId, id);
   const db = await getDb();
-  await db.delete(mistakes).where(and(eq(mistakes.id, id), eq(mistakes.userId, userId)));
+  await db.remove(mistakes, id);
 }
 
 /** Checks a drill answer. A correct answer marks the mistake resolved; it comes back if the same error is made again. */
