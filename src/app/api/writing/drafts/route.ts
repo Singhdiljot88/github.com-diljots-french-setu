@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { writingDrafts } from "@/db/schema";
 import { authed, body } from "@/server/http";
@@ -8,7 +7,8 @@ import { deadline, getOrCreateDraft } from "@/server/writing";
 export const GET = authed(async ({ req, user }) => {
   const taskRef = new URL(req.url).searchParams.get("taskRef");
   const db = await getDb();
-  const drafts = await db.select().from(writingDrafts).where(taskRef ? and(eq(writingDrafts.userId, user.id), eq(writingDrafts.taskRef, taskRef)) : eq(writingDrafts.userId, user.id)).orderBy(desc(writingDrafts.updatedAt)).limit(100);
+  const drafts = (await db.find(writingDrafts, taskRef ? { userId: user.id, taskRef } : { userId: user.id }))
+    .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime()).slice(0, 100);
   return { drafts };
 });
 

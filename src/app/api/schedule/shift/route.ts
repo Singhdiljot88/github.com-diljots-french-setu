@@ -1,4 +1,3 @@
-import { eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { profiles } from "@/db/schema";
 import { authed, HttpError } from "@/server/http";
@@ -15,7 +14,7 @@ export const POST = authed(async ({ user }) => {
   const parts = partsPerLesson(p.dailyMinutes as DailyMinutes, p.pace as Pace);
   const shiftBy = st.recovery.behindBy * parts;
   const db = await getDb();
-  await db.update(profiles).set({ scheduleShiftDays: p.scheduleShiftDays + shiftBy, updatedAt: new Date() }).where(eq(profiles.userId, user.id));
+  await db.update(profiles, user.id, { scheduleShiftDays: p.scheduleShiftDays + shiftBy, updatedAt: new Date() });
   void scheduleInput;
   return { shifted: shiftBy };
 });

@@ -1,5 +1,4 @@
 import "server-only";
-import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { mockAttempts, speakingSessions, type MockState, type SectionState } from "@/db/schema";
 import { getMock, getMocks } from "./content";
@@ -53,7 +52,7 @@ export function pastDeadline(deadline: string | undefined, now = new Date()) {
 
 async function row(userId: string, id: string) {
   const db = await getDb();
-  const [r] = await db.select().from(mockAttempts).where(and(eq(mockAttempts.id, id), eq(mockAttempts.userId, userId)));
+  const r = await db.getOwned(mockAttempts, id, userId);
   if (!r) throw new HttpError(404, "Practice exam not found");
   const m = getMock(r.mockId);
   if (!m) throw new HttpError(404, "This practice exam is no longer available");
@@ -63,9 +62,7 @@ async function row(userId: string, id: string) {
 async function save(r: Attempt, state: MockState) {
   const db = await getDb();
   const done = r.sections.every((k) => !!state.sections[k]?.submittedAt);
-  const [u] = await db.update(mockAttempts).set({ state, status: done ? "completed" : "in_progress", completedAt: done ? (r.completedAt ?? new Date()) : null })
-    .where(eq(mockAttempts.id, r.id)).returning();
-  return u;
+  return (await db.update(mockAttempts, r.id, { state, status: done ? "completed" : "in_progress", completedAt: done ? (r.completedAt ?? new Date()) : null }))!;
 }
 
 /** Loads an attempt and closes any section whose server-side time has run out. Safe to call on every request. */
@@ -125,7 +122,7 @@ async function finalise(userId: string, r: Attempt, m: Mock, k: SectionKey, stat
 
 export async function listAttempts(userId: string) {
   const db = await getDb();
-  return db.select().from(mockAttempts).where(eq(mockAttempts.userId, userId)).orderBy(desc(mockAttempts.createdAt)).limit(50);
+  return (await db.find(mockAttempts, { userId })).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 50);
 }
 
 export function examCatalog() {
@@ -138,8 +135,7 @@ export async function createAttempt(userId: string, mockId: string, sections: Se
   if (!keys.length) throw new HttpError(400, "Choose at least one section.");
   const db = await getDb();
   const state: MockState = { strict, sections: Object.fromEntries(keys.map((k) => [k, { answers: {} }])) };
-  const [a] = await db.insert(mockAttempts).values({ userId, mockId, variant: TEF_CANADA.variant, configVersion: TEF_CANADA.version, sections: keys, state }).returning();
-  return a;
+  return db.insert(mockAttempts, { userId, mockId, variant: TEF_CANADA.variant, configVersion: TEF_CANADA.version, sections: keys, state });
 }
 
 function requireOpen(state: MockState, k: SectionKey) {
@@ -372,7 +368,7 @@ export async function examView(userId: string, r: Attempt, m: Mock) {
   const db = await getDb();
   const out: Record<string, { id: string; isDemo: boolean; scenario: Awaited<ReturnType<typeof resolveScenario>>; turns: { role: "learner" | "partner"; text: string; help?: { en?: string; hi?: string } }[]; report: SpeakingReport | null }> = {};
   for (const [task, t] of Object.entries(sp.tasks ?? {})) {
-    const [row] = await db.select().from(speakingSessions).where(and(eq(speakingSessions.id, t.sessionId), eq(speakingSessions.userId, userId)));
+    const row = await db.getOwned(speakingSessions, t.sessionId, userId);
     if (!row) continue;
     out[task] = {
       id: row.id, isDemo: row.isDemo, scenario: await resolveScenario(row.mode as "tef_a" | "tef_b", row.scenarioRef),

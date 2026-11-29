@@ -1,11 +1,10 @@
 import "server-only";
-import { and, between, desc, eq, gte, like, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts, checkpointReports, dayProgress, mistakes, mockAttempts, reviewCards, savedWords, speakingSessions, studyLog, writingDrafts, type Skill } from "@/db/schema";
 import { CHECKPOINT_DAYS, PHASES } from "@/content/outline";
 import { learnerState, type Profile } from "./learner";
 import { SKILLS, skillStats, mistakeCategoryCounts } from "./stats";
-import { vocabularyStats } from "./words";
+import { vocabularyCounts, vocabularyStats } from "./words";
 import { attemptSummary } from "./exam";
 import { addDays, diffDays } from "@/lib/dates";
 import { courseEndDate } from "@/lib/schedule";
@@ -23,15 +22,16 @@ export async function progressOverview(userId: string, profile: Profile) {
   const phases = PHASES.map((p) => ({ ...p, done: completedDays.filter((d) => d >= p.from && d <= p.to).length, total: p.to - p.from + 1 }));
 
   const since = addDays(st.today, -13);
-  const daily = await db.select({ date: studyLog.localDate, m: sql<number>`sum(${studyLog.minutes})` }).from(studyLog)
-    .where(and(eq(studyLog.userId, userId), gte(studyLog.localDate, since))).groupBy(studyLog.localDate);
-  const byDate = new Map(daily.map((d) => [d.date, Math.round(Number(d.m))]));
+  const logs = await db.find(studyLog, { userId });
+  const sums = new Map<string, number>();
+  for (const l of logs) if (l.localDate >= since) sums.set(l.localDate, (sums.get(l.localDate) ?? 0) + Number(l.minutes));
+  const byDate = new Map([...sums].map(([d, m]) => [d, Math.round(m)]));
   const last14 = Array.from({ length: 14 }, (_, i) => { const date = addDays(since, i); return { date, minutes: byDate.get(date) ?? 0 }; });
-  const [tot] = await db.select({ m: sql<number>`coalesce(sum(${studyLog.minutes}), 0)`, days: sql<number>`count(distinct ${studyLog.localDate})::int` }).from(studyLog).where(eq(studyLog.userId, userId));
+  const tot = { m: logs.reduce((a, l) => a + Number(l.minutes), 0), days: new Set(logs.map((l) => l.localDate)).size };
 
-  const [w] = await db.select({ n: sql<number>`count(*)::int` }).from(writingDrafts).where(and(eq(writingDrafts.userId, userId), eq(writingDrafts.status, "submitted")));
-  const [s] = await db.select({ n: sql<number>`count(*)::int` }).from(speakingSessions).where(eq(speakingSessions.userId, userId));
-  const mocks = (await db.select().from(mockAttempts).where(eq(mockAttempts.userId, userId)).orderBy(desc(mockAttempts.createdAt)).limit(20)).map(attemptSummary);
+  const w = { n: (await db.find(writingDrafts, { userId, status: "submitted" })).length };
+  const s = { n: (await db.find(speakingSessions, { userId })).length };
+  const mocks = (await db.find(mockAttempts, { userId })).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 20).map(attemptSummary);
 
   return {
     today: st.today, scheduledDay: st.scheduledDay, nextIncomplete: st.nextIncomplete, beforeStart: st.slot.beforeStart,
@@ -50,7 +50,8 @@ export async function buildCheckpointReport(userId: string, checkpoint: number, 
   const db = await getDb();
   const from = checkpoint - 19, to = checkpoint;
   const phase = PHASES.find((p) => p.to === checkpoint);
-  const prog = await db.select().from(dayProgress).where(and(eq(dayProgress.userId, userId), between(dayProgress.day, from, to)));
+  const inBlock = (d: number | null | undefined) => d != null && d >= from && d <= to;
+  const prog = (await db.find(dayProgress, { userId })).filter((p) => inBlock(p.day));
   const completed = prog.filter((p) => p.status === "completed").map((p) => p.day).sort((a, b) => a - b);
   /** Days the plan has already reached but that are not done; future days are not "missing". */
   const missing = Array.from({ length: 20 }, (_, i) => from + i).filter((d) => d < scheduledDay && !completed.includes(d));
@@ -66,28 +67,24 @@ export async function buildCheckpointReport(userId: string, checkpoint: number, 
     (a.score >= 0.7 ? canDo : toRevisit).push({ day: a.day, en: l.day.objective.en, hi: l.day.objective.hi, score: a.score });
   }
 
-  const rows = await db.select({ skill: attempts.skill, correct: attempts.correct, score: attempts.score }).from(attempts)
-    .where(and(eq(attempts.userId, userId), between(attempts.day, from, to), sql`(${attempts.correct} is not null or ${attempts.score} is not null)`));
+  const rows = (await db.find(attempts, { userId })).filter((a) => inBlock(a.day) && (a.correct !== null || a.score !== null));
   const skills = SKILLS.map((skill) => {
     const xs = rows.filter((r) => r.skill === skill);
     return { skill, attempts: xs.length, accuracy: xs.length >= 3 ? xs.reduce((a, r) => a + scoreOf(r), 0) / xs.length : null };
   }).filter((x) => x.attempts > 0);
 
-  const dayRef = or(...Array.from({ length: 20 }, (_, i) => like(savedWords.sourceRef, `day:${from + i}`)));
-  const [vocab] = await db.select({
-    words: sql<number>`count(distinct ${savedWords.id})::int`,
-    retained: sql<number>`count(distinct case when ${reviewCards.state} = 'review' and ${reviewCards.intervalDays} >= 7 then ${savedWords.id} end)::int`,
-  }).from(savedWords).leftJoin(reviewCards, eq(reviewCards.savedWordId, savedWords.id)).where(and(eq(savedWords.userId, userId), dayRef));
+  const dayRefs = new Set(Array.from({ length: 20 }, (_, i) => `day:${from + i}`));
+  const blockWords = (await db.find(savedWords, { userId })).filter((w) => w.sourceRef != null && dayRefs.has(w.sourceRef));
+  const vocab = vocabularyCounts(blockWords, await db.find(reviewCards, { userId }));
 
-  const mistakeRef = or(...Array.from({ length: 20 }, (_, i) => or(eq(mistakes.sourceRef, `day:${from + i}`), like(mistakes.sourceRef, `day:${from + i}:%`))));
-  const ms = await db.select().from(mistakes).where(and(eq(mistakes.userId, userId), mistakeRef)).orderBy(desc(mistakes.occurrences)).limit(200);
+  /** "day:N" or "day:N:…" for a day in this block. */
+  const inBlockRef = (ref: string | null) => !!ref && dayRefs.has(ref.split(":").slice(0, 2).join(":"));
+  const ms = (await db.find(mistakes, { userId })).filter((m) => inBlockRef(m.sourceRef)).sort((a, b) => b.occurrences - a.occurrences).slice(0, 200);
   const mistakeByCategory: Record<string, { open: number; resolved: number }> = {};
   for (const m of ms) { mistakeByCategory[m.category] ??= { open: 0, resolved: 0 }; mistakeByCategory[m.category][m.resolved ? "resolved" : "open"] += m.occurrences; }
 
-  const draftRef = or(...Array.from({ length: 20 }, (_, i) => eq(writingDrafts.taskRef, `day:${from + i}`)));
-  const [wr] = await db.select({ n: sql<number>`count(*)::int` }).from(writingDrafts).where(and(eq(writingDrafts.userId, userId), eq(writingDrafts.status, "submitted"), draftRef));
-  const spRef = or(...Array.from({ length: 20 }, (_, i) => eq(speakingSessions.scenarioRef, `day:${from + i}`)));
-  const [sp] = await db.select({ n: sql<number>`count(*)::int` }).from(speakingSessions).where(and(eq(speakingSessions.userId, userId), spRef));
+  const wr = { n: (await db.find(writingDrafts, { userId, status: "submitted" })).filter((d) => dayRefs.has(d.taskRef)).length };
+  const sp = { n: (await db.find(speakingSessions, { userId })).filter((s) => dayRefs.has(s.scenarioRef)).length };
 
   return {
     checkpoint, from, to, phase: phase ? { en: phase.en, hi: phase.hi, phase: phase.phase } : null,
@@ -143,11 +140,11 @@ export function pacingNote(profile: Profile, today: string, nextIncomplete: numb
 /** Returns the saved snapshot for a reached checkpoint, saving one the first time it is viewed. Before then, a live report. */
 export async function checkpointReport(userId: string, checkpoint: number, reached: boolean, scheduledDay: number) {
   const db = await getDb();
-  const [saved] = await db.select().from(checkpointReports).where(and(eq(checkpointReports.userId, userId), eq(checkpointReports.day, checkpoint))).orderBy(desc(checkpointReports.createdAt)).limit(1);
+  const [saved] = (await db.find(checkpointReports, { userId, day: checkpoint })).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   const live = await buildCheckpointReport(userId, checkpoint, scheduledDay);
   if (!reached) return { report: live, snapshot: null as null | { createdAt: Date; report: CheckpointReport } };
   if (!saved) {
-    const [row] = await db.insert(checkpointReports).values({ userId, day: checkpoint, report: live }).returning();
+    const row = await db.insert(checkpointReports, { userId, day: checkpoint, report: live });
     return { report: live, snapshot: { createdAt: row.createdAt, report: live } };
   }
   return { report: live, snapshot: { createdAt: saved.createdAt, report: saved.report as CheckpointReport } };

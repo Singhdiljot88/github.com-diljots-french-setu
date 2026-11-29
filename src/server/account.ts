@@ -1,5 +1,4 @@
 import "server-only";
-import { eq, like } from "drizzle-orm";
 import { getDb } from "@/db";
 import * as t from "@/db/schema";
 import { destroySession, verifyPassword } from "./auth";
@@ -17,12 +16,13 @@ const USER_TABLES = {
 /** Everything stored about the learner, as JSON. Audio recordings are listed without their audio bytes. */
 export async function exportUserData(userId: string) {
   const db = await getDb();
-  const [u] = await db.select({ id: t.users.id, email: t.users.email, isGuest: t.users.isGuest, createdAt: t.users.createdAt }).from(t.users).where(eq(t.users.id, userId));
+  const user = await db.get(t.users, userId);
+  const u = user ? { id: user.id, email: user.email, isGuest: user.isGuest, createdAt: user.createdAt } : undefined;
   const data: Record<string, unknown> = {};
   for (const [name, table] of Object.entries(USER_TABLES)) {
-    data[name] = await db.select().from(table).where(eq(table.userId, userId));
+    data[name] = await db.find(table, { userId });
   }
-  data.recordings = await db.select({ id: t.recordings.id, kind: t.recordings.kind, ref: t.recordings.ref, mime: t.recordings.mime, createdAt: t.recordings.createdAt }).from(t.recordings).where(eq(t.recordings.userId, userId));
+  data.recordings = (await db.find(t.recordings, { userId })).map((r) => ({ id: r.id, kind: r.kind, ref: r.ref, mime: r.mime, createdAt: r.createdAt }));
   return {
     format: "french-setu-export", version: 1, exportedAt: new Date().toISOString(),
     notes: [
@@ -33,14 +33,21 @@ export async function exportUserData(userId: string) {
   };
 }
 
-/** Deletes the account and, through cascading foreign keys, every row that belongs to it. */
+/** Deletes the account and every record that belongs to it. */
 export async function deleteAccount(userId: string, o: { confirm: string; password?: string }) {
   const db = await getDb();
-  const [u] = await db.select().from(t.users).where(eq(t.users.id, userId));
+  const u = await db.get(t.users, userId);
   if (!u) throw new HttpError(404, "Account not found");
   if (o.confirm.trim().toLowerCase() !== "delete") throw new HttpError(400, "Type DELETE to confirm.");
   if (!u.isGuest && !(o.password && (await verifyPassword(o.password, u.passwordHash)))) throw new HttpError(403, "The password is not correct.");
-  await db.delete(t.aiCache).where(like(t.aiCache.key, `u:${userId}:%`));
-  await db.delete(t.users).where(eq(t.users.id, userId));
+  await deleteUserRecords(userId);
   await destroySession();
+}
+
+/** Removes everything stored for a learner: every table keyed by userId, their sessions, recordings and account. */
+export async function deleteUserRecords(userId: string) {
+  const db = await getDb();
+  for (const table of [...Object.values(USER_TABLES), t.recordings, t.sessions]) await db.removeWhere(table, { userId });
+  await db.removeWhere(t.aiCache, { userId });
+  await db.remove(t.users, userId);
 }

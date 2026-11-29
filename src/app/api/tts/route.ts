@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { ttsCache } from "@/db/schema";
 import { authed, HttpError } from "@/server/http";
@@ -49,7 +48,7 @@ export const GET = authed(async ({ req }) => {
   const voiceId = provider === "speko" ? spekoVoice(voice) : voice;
   const key = createHash("sha256").update(JSON.stringify([provider, voiceId, slow, text])).digest("hex");
   const db = await getDb();
-  const [hit] = await db.select().from(ttsCache).where(eq(ttsCache.key, key));
+  const hit = await db.get(ttsCache, key);
   if (hit) {
     const raw = /^audio\/(pcm|l16)/i.test(hit.mime);
     const body = raw ? pcmToWav(Buffer.from(hit.audio), Number(/rate=(\d+)/i.exec(hit.mime)?.[1]) || 24000) : hit.audio;
@@ -100,6 +99,7 @@ export const GET = authed(async ({ req }) => {
     if (e instanceof HttpError) throw e;
     throw new HttpError(502, (e as Error).name === "AbortError" ? "Speech service timed out." : "Could not reach the speech service.");
   } finally { clearTimeout(timer); }
-  await db.insert(ttsCache).values({ key, provider, mime, audio }).onConflictDoNothing();
+  // Caching is best effort: a clip too large for one Firestore document is simply not cached.
+  await db.insertIfAbsent(ttsCache, { key, provider, mime, audio }).catch((e) => console.warn("[tts] not cached:", (e as Error).message));
   return audioResponse(req, new Uint8Array(audio), mime);
 });

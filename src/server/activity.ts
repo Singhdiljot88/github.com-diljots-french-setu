@@ -1,5 +1,4 @@
 import "server-only";
-import { and, eq, gte } from "drizzle-orm";
 import { getDb } from "@/db";
 import { attempts, studyLog } from "@/db/schema";
 import { addDays, localDate } from "@/lib/dates";
@@ -39,10 +38,8 @@ export async function activitySummary(userId: string, timezone: string, now = ne
   const since = addDays(today, -400);
   const totals = new Map<string, { minutes: number; answers: number }>();
   const bump = (d: string, m: number, a: number) => { const t = totals.get(d) ?? { minutes: 0, answers: 0 }; t.minutes += m; t.answers += a; totals.set(d, t); };
-  const logs = await db.select({ d: studyLog.localDate, m: studyLog.minutes }).from(studyLog).where(and(eq(studyLog.userId, userId), gte(studyLog.localDate, since)));
-  for (const l of logs) bump(l.d, Number(l.m), 0);
+  for (const l of await db.find(studyLog, { userId })) if (l.localDate >= since) bump(l.localDate, Number(l.minutes), 0);
   const sinceTs = new Date(Date.parse(`${since}T00:00:00Z`));
-  const ans = await db.select({ at: attempts.createdAt }).from(attempts).where(and(eq(attempts.userId, userId), gte(attempts.createdAt, sinceTs)));
-  for (const a of ans) bump(localDate(timezone, a.at), 0, 1);
+  for (const a of await db.find(attempts, { userId })) if (a.createdAt >= sinceTs) bump(localDate(timezone, a.createdAt), 0, 1);
   return summarise(today, totals);
 }

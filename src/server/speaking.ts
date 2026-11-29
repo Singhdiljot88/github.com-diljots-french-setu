@@ -1,5 +1,4 @@
 import "server-only";
-import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/db";
 import { speakingSessions, type SpeakingTurn } from "@/db/schema";
@@ -163,16 +162,16 @@ export async function startSession(userId: string, mode: SpeakingMode, ref: stri
   const s = await resolveScenario(mode, ref);
   const ai = useAi && aiProvider() !== "demo";
   const db = await getDb();
-  const [row] = await db.insert(speakingSessions).values({
+  const row = await db.insert(speakingSessions, {
     userId, mode, scenarioRef: ref, provider: ai ? aiProvider() : "scripted", isDemo: !ai,
     turns: [{ role: "partner", text: s.opening, at: new Date().toISOString() }],
-  }).returning();
+  });
   return { session: row, scenario: s };
 }
 
 async function loadSession(userId: string, id: string) {
   const db = await getDb();
-  const [row] = await db.select().from(speakingSessions).where(and(eq(speakingSessions.id, id), eq(speakingSessions.userId, userId)));
+  const row = await db.getOwned(speakingSessions, id, userId);
   if (!row) throw new HttpError(404, "Session not found");
   return row;
 }
@@ -205,7 +204,7 @@ export async function takeTurn(userId: string, id: string, text: string, via: Sp
   }
   turns.push(partner);
   const db = await getDb();
-  await db.update(speakingSessions).set({ turns }).where(eq(speakingSessions.id, row.id));
+  await db.update(speakingSessions, row.id, { turns });
   return { partner, finished, note, label: row.isDemo ? DemoTurn.label : undefined };
 }
 
@@ -289,12 +288,13 @@ Also give strengths, up to 6 corrections (isError=false only for real style choi
   }
   await recordAttempt(userId, { kind: "speaking", itemRef: `speaking:${row.mode}:${row.scenarioRef}`, skill: "speaking", correct: null, score: null, response: { stats } });
   const db = await getDb();
-  await db.update(speakingSessions).set({ feedback: report, endedAt: new Date() }).where(eq(speakingSessions.id, row.id));
+  await db.update(speakingSessions, row.id, { feedback: report, endedAt: new Date() });
   return report;
 }
 
 export async function recentSessions(userId: string) {
   const db = await getDb();
-  return db.select({ id: speakingSessions.id, mode: speakingSessions.mode, scenarioRef: speakingSessions.scenarioRef, createdAt: speakingSessions.createdAt, endedAt: speakingSessions.endedAt, isDemo: speakingSessions.isDemo })
-    .from(speakingSessions).where(eq(speakingSessions.userId, userId)).orderBy(desc(speakingSessions.createdAt)).limit(10);
+  return (await db.find(speakingSessions, { userId }))
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 10)
+    .map((s) => ({ id: s.id, mode: s.mode, scenarioRef: s.scenarioRef, createdAt: s.createdAt, endedAt: s.endedAt, isDemo: s.isDemo }));
 }

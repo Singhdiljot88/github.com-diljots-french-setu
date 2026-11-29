@@ -341,6 +341,8 @@ export const aiUsage = pgTable("ai_usage", {
 
 export const aiCache = pgTable("ai_cache", {
   key: text("key").primaryKey(),
+  /** Set for per-learner entries (keys "u:<userId>:…") so they can be removed with the account. */
+  userId: uuid("user_id"),
   value: jsonb("value").notNull(),
   createdAt: createdAt(),
 });

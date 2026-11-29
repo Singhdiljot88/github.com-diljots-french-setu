@@ -2,7 +2,6 @@ import "server-only";
 import crypto from "node:crypto";
 import { promisify } from "node:util";
 import { cookies } from "next/headers";
-import { and, eq, gt, lt } from "drizzle-orm";
 import { getDb } from "@/db";
 import { profiles, sessions, users } from "@/db/schema";
 
@@ -33,8 +32,10 @@ export async function createSession(userId: string) {
   const db = await getDb();
   const token = crypto.randomBytes(32).toString("base64url");
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 86_400_000);
-  await db.insert(sessions).values({ id: tokenHash(token), userId, expiresAt });
-  await db.delete(sessions).where(lt(sessions.expiresAt, new Date()));
+  await db.insert(sessions, { id: tokenHash(token), userId, expiresAt });
+  // Expired sessions of this learner are cleared as new ones are made.
+  const now = Date.now();
+  for (const s of await db.find(sessions, { userId })) if (s.expiresAt.getTime() < now) await db.remove(sessions, s.id);
   const jar = await cookies();
   jar.set(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production" && process.env.INSECURE_COOKIES !== "true", path: "/", expires: expiresAt });
 }
@@ -44,7 +45,7 @@ export async function destroySession() {
   const token = jar.get(SESSION_COOKIE)?.value;
   if (token) {
     const db = await getDb();
-    await db.delete(sessions).where(eq(sessions.id, tokenHash(token)));
+    await db.remove(sessions, tokenHash(token));
   }
   jar.delete(SESSION_COOKIE);
 }
@@ -56,10 +57,10 @@ export async function getCurrentUser(): Promise<CurrentUser | null> {
   const token = jar.get(SESSION_COOKIE)?.value;
   if (!token) return null;
   const db = await getDb();
-  const rows = await db.select({ id: users.id, email: users.email, isGuest: users.isGuest }).from(sessions)
-    .innerJoin(users, eq(users.id, sessions.userId))
-    .where(and(eq(sessions.id, tokenHash(token)), gt(sessions.expiresAt, new Date())));
-  return rows[0] ?? null;
+  const s = await db.get(sessions, tokenHash(token));
+  if (!s || s.expiresAt.getTime() <= Date.now()) return null;
+  const u = await db.get(users, s.userId);
+  return u ? { id: u.id, email: u.email, isGuest: u.isGuest } : null;
 }
 
 export class AuthError extends Error { status = 401; }
@@ -80,9 +81,8 @@ export async function signUp(email: string, password: string, isGuest = false) {
   const e = email.trim().toLowerCase();
   if (!validateEmail(e)) return { error: "Please enter a valid email address." } as const;
   if (password.length < 8) return { error: "Use at least 8 characters for your password." } as const;
-  const exists = await db.select({ id: users.id }).from(users).where(eq(users.email, e));
-  if (exists.length) return { error: "An account with this email already exists. Try signing in." } as const;
-  const [u] = await db.insert(users).values({ email: e, passwordHash: await hashPassword(password), isGuest }).returning({ id: users.id });
+  if (await db.findOne(users, { email: e })) return { error: "An account with this email already exists. Try signing in." } as const;
+  const u = await db.insert(users, { email: e, passwordHash: await hashPassword(password), isGuest });
   await createSession(u.id);
   return { userId: u.id } as const;
 }
@@ -90,7 +90,7 @@ export async function signUp(email: string, password: string, isGuest = false) {
 export async function signIn(email: string, password: string) {
   const db = await getDb();
   const e = email.trim().toLowerCase();
-  const [u] = await db.select().from(users).where(eq(users.email, e));
+  const u = await db.findOne(users, { email: e });
   if (!u) {
     await verifyPassword(password, DUMMY_HASH);
     return { error: "Email or password is incorrect." } as const;
@@ -102,6 +102,5 @@ export async function signIn(email: string, password: string) {
 
 export async function getProfile(userId: string) {
   const db = await getDb();
-  const [p] = await db.select().from(profiles).where(eq(profiles.userId, userId));
-  return p ?? null;
+  return db.get(profiles, userId);
 }

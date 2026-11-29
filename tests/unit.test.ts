@@ -322,23 +322,25 @@ describe("Say it word matching", () => {
 
 describe("database setup errors", async () => {
   const { asDbSetupError, DbSetupError } = await import("@/db/errors");
-  it("explains common Supabase connection mistakes in plain words", () => {
-    expect(asDbSetupError({ code: "28P01", message: "password authentication failed for user" })?.message).toMatch(/password/);
-    expect(asDbSetupError({ code: "XX000", message: "Tenant or user not found" })?.message).toMatch(/Transaction pooler/);
-    expect(asDbSetupError({ code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND db.example" })?.message).toMatch(/could not connect/);
+  it("explains common Firestore setup mistakes in plain words", () => {
+    expect(asDbSetupError({ code: 5, message: "5 NOT_FOUND: The database (default) does not exist for project x" })?.message).toMatch(/Firestore is not turned on/);
+    expect(asDbSetupError({ code: 7, message: "7 PERMISSION_DENIED: Missing or insufficient permissions." })?.message).toMatch(/not allowed/);
+    expect(asDbSetupError({ code: 16, message: "16 UNAUTHENTICATED: Request had invalid authentication credentials." })?.message).toMatch(/rejected the credentials/);
+    expect(asDbSetupError({ code: 14, message: "14 UNAVAILABLE: No connection established" })?.message).toMatch(/could not reach/);
     expect(asDbSetupError(new DbSetupError("x"))).toBeInstanceOf(DbSetupError);
-    expect(asDbSetupError(new Error("syntax error at or near"))).toBeNull();
+    expect(asDbSetupError(new Error("Document too large"))).toBeNull();
   });
 });
 
-describe("database address", async () => {
-  const { databaseUrl } = await import("@/db");
-  it("uses DATABASE_URL, or POSTGRES_URL from the Vercel Supabase integration with SSL on", () => {
-    expect(databaseUrl({})).toEqual({ ssl: false });
-    expect(databaseUrl({ DATABASE_URL: "postgres://u:p@localhost:5432/db" })).toEqual({ url: "postgres://u:p@localhost:5432/db", ssl: false });
-    const v = databaseUrl({ POSTGRES_URL: "postgres://postgres.ref:p@aws-0-ca-central-1.pooler.supabase.com:6543/postgres?sslmode=require&supa=base-pooler.x" });
-    expect(v.ssl).toBe(true);
-    expect(v.url).not.toContain("sslmode");
-    expect(v.url).toContain("supa=base-pooler.x");
+describe("Firebase settings", async () => {
+  const { firebaseConfig } = await import("@/db");
+  const key = { type: "service_account", project_id: "shabdsetu-test", client_email: "x@y", private_key: "k" };
+  it("reads the service account key as JSON or base64, or a project id with other credentials", () => {
+    expect(firebaseConfig({})).toBeNull();
+    expect(firebaseConfig({ FIREBASE_SERVICE_ACCOUNT: JSON.stringify(key) })).toEqual({ serviceAccount: key, projectId: "shabdsetu-test" });
+    expect(firebaseConfig({ FIREBASE_SERVICE_ACCOUNT: Buffer.from(JSON.stringify(key)).toString("base64") })?.projectId).toBe("shabdsetu-test");
+    expect(firebaseConfig({ FIREBASE_PROJECT_ID: "p" })).toBeNull();
+    expect(firebaseConfig({ FIREBASE_PROJECT_ID: "p", FIRESTORE_EMULATOR_HOST: "localhost:8080" })).toEqual({ projectId: "p" });
+    expect(() => firebaseConfig({ FIREBASE_SERVICE_ACCOUNT: "{not json" })).toThrow(/not valid JSON/);
   });
 });
