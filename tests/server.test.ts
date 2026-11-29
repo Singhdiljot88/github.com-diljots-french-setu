@@ -30,6 +30,7 @@ import { writingFeedbackFor } from "@/server/writing-feedback";
 import { deleteAccount, exportUserData } from "@/server/account";
 import { saveWord, rateCard } from "@/server/words";
 import { z } from "zod";
+import { seedContent } from "@/server/seed";
 
 let A = "", B = "";
 const httpStatus = async (p: Promise<unknown>) => { try { await p; return 200; } catch (e) { if (e instanceof HttpError) return e.status; throw e; } };
@@ -179,5 +180,21 @@ describe("data export and account deletion", () => {
       expect(await db.find(table, { userId: A })).toHaveLength(0);
     }
     expect((await listMistakes(B)).length).toBe(1);
+  });
+});
+
+describe("content seeding", () => {
+  it("reloads lessons and dictionary when the version log was copied without the content", async () => {
+    const db = await getDb();
+    const lessons = await db.find(t.lessons, {});
+    const dict = await db.find(t.dictEntries, {});
+    expect(lessons.length).toBeGreaterThan(0);
+    expect(dict.length).toBeGreaterThan(0);
+    // Simulate a data copy that brought content_versions across but not the content.
+    await db.removeWhere(t.lessons, {});
+    await db.removeWhere(t.dictEntries, {});
+    await seedContent(db);
+    expect((await db.find(t.lessons, {})).length).toBe(lessons.length);
+    expect((await db.find(t.dictEntries, {})).length).toBe(dict.length);
   });
 });
